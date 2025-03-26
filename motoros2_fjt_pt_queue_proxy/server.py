@@ -6,29 +6,33 @@ from __future__ import annotations
 import sys
 import time
 import math
+import threading
+import asyncio 
 
 import rclpy
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.duration import Duration
+from rclpy.time import Time
 
 from control_msgs.action import FollowJointTrajectory
 from trajectory_msgs.msg import JointTrajectoryPoint
 from motoros2_interfaces.msg import QueueResultEnum
 from motoros2_interfaces.srv import QueueTrajPoint
-# TODO: check RobotStatus to check whether e-stops or other error
-# conditions prevent the robot from actually execution the motion we've
-# queued. If there are errors, abort any active goal, reject new goals.
-# Similar to https://github.com/ros-industrial/industrial_core/pull/271
-#from industrial_msgs.msg import RobotStatus
+from industrial_msgs.msg import RobotStatus, TriState, RobotMode
 from sensor_msgs.msg import JointState
 
-from simple_actions import SimpleActionServer
 
 MAX_RETRIES_PARAM = "max_retries"
 BUSY_WAIT_TIME_PARAM = "busy_wait_time"
+QUEUE_POINT_RESPONSE_WAIT_TIME_PARAM = "queue_point_response_wait_time"
 CONVERGENCE_THRESHOLD_PARAM = "convergence_threshold"
+ABORT_ON_TIMEOUT_PARAM = "abort_on_timeout"
 
 MAX_RETRIES_DEFAULT = 20
 BUSY_WAIT_TIME_DEFAULT = 0.05
+QUEUE_POINT_RESPONSE_WAIT_TIME_DEFAULT = 0.1
 CONVERGENCE_THRESHOLD_DEFAULT = 0.01
+ABORT_ON_TIMEOUT_DEFAULT = True
 
 class PointQueueProxy:
     def __init__(self, node):
@@ -36,10 +40,15 @@ class PointQueueProxy:
         self._logger = self._node.get_logger()
         self._logger.info("PointQueueProxy: initialising ..")
 
+        self._goal_handle = None
+        self._goal_lock = threading.Lock()
+
         # Declare ROS parameters
         self._node.declare_parameter(MAX_RETRIES_PARAM, MAX_RETRIES_DEFAULT)
         self._node.declare_parameter(BUSY_WAIT_TIME_PARAM, BUSY_WAIT_TIME_DEFAULT)
+        self._node.declare_parameter(QUEUE_POINT_RESPONSE_WAIT_TIME_PARAM, QUEUE_POINT_RESPONSE_WAIT_TIME_DEFAULT)
         self._node.declare_parameter(CONVERGENCE_THRESHOLD_PARAM, CONVERGENCE_THRESHOLD_DEFAULT)
+        self._node.declare_parameter(ABORT_ON_TIMEOUT_PARAM, ABORT_ON_TIMEOUT_DEFAULT)
 
         # maximum nr of retries per traj pt
         try:
@@ -53,18 +62,35 @@ class PointQueueProxy:
         except:
             self._logger.warning(f"Failed to load {BUSY_WAIT_TIME_PARAM} parameter, " 
                                  f"defaulting to {BUSY_WAIT_TIME_DEFAULT}")
+        # seconds: how long to wait for the point queue server to respond
+        try:
+            self._point_queue_response_wait_time = float(self._node.get_parameter(QUEUE_POINT_RESPONSE_WAIT_TIME_PARAM).value)
+        except:
+            self._logger.warning(f"Failed to load {QUEUE_POINT_RESPONSE_WAIT_TIME_PARAM} parameter, " 
+                                 f"defaulting to {QUEUE_POINT_RESPONSE_WAIT_TIME_DEFAULT}")
         # radians: total joint distance, not per-joint
         try:
             self._convergence_threshold = float(self._node.get_parameter(CONVERGENCE_THRESHOLD_PARAM).value)
         except:
             self._logger.warning(f"Failed to load {CONVERGENCE_THRESHOLD_PARAM} parameter, " 
                                  f"defaulting to {CONVERGENCE_THRESHOLD_DEFAULT}")
+        # true/false: whether timeout is enforced
+        try:
+            self._abort_on_timeout = bool(self._node.get_parameter(ABORT_ON_TIMEOUT_PARAM).value)
+        except:
+            self._logger.warning(f"Failed to load {ABORT_ON_TIMEOUT_PARAM} parameter, " 
+                                 f"defaulting to {ABORT_ON_TIMEOUT_DEFAULT}")
 
-        # TODO: use remapping, not parameters
-        self._joint_states_topic: str = 'joint_states'
-        self._fjt_namespace: str = 'joint_trajectory_controller'
-        self._fjt_name: str = 'follow_joint_trajectory'
-        self._queue_pt_srv: str = 'queue_traj_point'
+        original_joint_states_topic: str = 'joint_states'
+        original_robot_status_topic: str = 'robot_status'
+        original_fjt_namespace: str = 'joint_trajectory_controller'
+        original_fjt_name: str = 'follow_joint_trajectory'
+        original_queue_pt_srv: str = 'queue_traj_point'
+        self._joint_states_topic = self._node.resolve_service_name(original_joint_states_topic)
+        self._robot_status_topic = self._node.resolve_service_name(original_robot_status_topic)
+        self._fjt_namespace: str = self._node.resolve_service_name(original_fjt_namespace)
+        self._fjt_name: str = self._node.resolve_service_name(original_fjt_name)
+        self._queue_pt_srv: str = self._node.resolve_service_name(original_queue_pt_srv)
 
         # first the service client, as there's no point in continuing if the
         # server is not available
@@ -72,16 +98,19 @@ class PointQueueProxy:
         self._queue_pt_client = self._node.create_client(
             QueueTrajPoint, self._queue_pt_srv, callback_group=self._cbg_svc)
         while not self._queue_pt_client.wait_for_service(timeout_sec=5.0):
-            self._logger.info('Waiting for queue_traj_point server ..')
+            self._logger.info(f'Waiting for queue_traj_point server... ({self._queue_pt_srv})')
 
-        # TODO: see whether this needs its own callback group (if yes: can't
-        # use simple_actions any more I believe)
-        fjt_server_ns = f'{self._fjt_namespace}/{self._fjt_name}'
-        self._logger.debug(f"Starting action server on '{fjt_server_ns}'")
-        self._action_server = SimpleActionServer(
+        fjt_fully_qualified_name = f'{self._fjt_namespace}{self._fjt_name}'
+        self._logger.info(f"Starting action server on '{fjt_fully_qualified_name}'")
+        self._action_server = ActionServer(
             self._node, FollowJointTrajectory,
-            fjt_server_ns,
-            self.fjt_goal_callback)
+            fjt_fully_qualified_name,
+            goal_callback=self.fjt_goal_callback,
+            cancel_callback=self.fjt_cancel_callback,
+            execute_callback=self.fjt_execute_callback,
+            handle_accepted_callback=self.fjt_handle_accepted_callback,
+            callback_group=rclpy.callback_groups.ReentrantCallbackGroup()
+            )
 
         # MotoROS2 might be using 'sensor_data' profile or 'default'.
         # Use 'sensor_data' here, as it should be compatible with both
@@ -89,14 +118,42 @@ class PointQueueProxy:
             JointState, self._joint_states_topic, self._js_callback,
             qos_profile=rclpy.qos.QoSPresetProfiles.get_from_short_key('sensor_data'),
             callback_group=rclpy.callback_groups.MutuallyExclusiveCallbackGroup())
+        
+        self._sub_rs = self._node.create_subscription(
+            RobotStatus, self._robot_status_topic, self._rs_callback,
+            qos_profile=rclpy.qos.QoSPresetProfiles.get_from_short_key('sensor_data'),
+            callback_group=rclpy.callback_groups.MutuallyExclusiveCallbackGroup())
 
         # stores last message we received from controller
-        self._latest_jstates: JointState = None
+        self._latest_joint_states: JointState = None
+        self._latest_joint_states_lock = threading.Lock()
+
+        self._latest_robot_status: RobotStatus = None
+        self._latest_robot_status_lock = threading.Lock()
 
         self._logger.info("PointQueueProxy: initialisation complete")
 
 
-    def _queue_point(self, joint_names: list[str], pt: JointTrajectoryPoint, max_retries: int = 0):
+    def destroy(self):
+        self._action_server.destroy()
+        super().destroy_node()
+
+
+    def fjt_cancel_callback(self, goal):
+        self._logger.warning("Received cancel request")
+        return CancelResponse.ACCEPT
+    
+
+    def fjt_handle_accepted_callback(self, goal_handle):
+        with self._goal_lock:
+            if self._goal_handle is not None and self._goal_handle.is_active:
+                self._logger.warning("Aborting previous goal")
+                self._goal_handle.abort()
+            self._goal_handle = goal_handle
+        goal_handle.execute()
+        
+
+    async def _queue_point(self, joint_names: list[str], pt: JointTrajectoryPoint, max_retries: int = 0):
         self._logger.debug(f"attempting to queue pt (max_retries: {max_retries})")
 
         attempts: int = 0
@@ -107,11 +164,14 @@ class PointQueueProxy:
         while rclpy.ok() and ((attempts < max_retries) if max_retries else True):
             self._logger.debug(f"queuing pt (attempt: {attempts})")
 
-            # use a sync request to keep control flow 'simple'.
-            # This should work as we use different cb grps and an mt executor.
-            # TODO: the synchronous call does not support setting a timeout,
-            # so if the server dies/disappears, this hangs forever
-            response = self._queue_pt_client.call(req)
+            # Right now the calling function aborts immediately if the action server does not respond in time
+            request_future = self._queue_pt_client.call_async(req)
+            try:
+                response = await asyncio.wait_for(request_future, self._point_queue_response_wait_time)
+            except asyncio.TimeoutError:
+                self._logger.error("The queue point server did not respond in time")
+                result_code = -1
+                break
 
             # only if we receive a BUSY response we try again. Anything else
             # is something only the caller can handle (including OK)
@@ -129,7 +189,7 @@ class PointQueueProxy:
                 break
 
             # anything else is an error, so report
-            self._logger.warning(
+            self._logger.error(
                 f"queue server returned error: '{response.message}' ({result_code})")
             break
 
@@ -138,14 +198,12 @@ class PointQueueProxy:
 
 
     def _js_callback(self, msg):
-        # TODO: add locking (if needed)
-        self._latest_jstates = msg
+        with self._latest_joint_states_lock:
+            self._latest_joint_states = msg
 
-        # NOTE: this does not work with upstream 'simple_actions', as it
-        #       treats is_active as a method on the goal handle (it's a property).
-        #       See https://github.com/DLu/simple_actions/issues/1
-        if not self._action_server.is_active() or not self._action_server.is_executing():
-            return
+        with self._goal_lock:
+            if self._goal_handle is None or not self._goal_handle.is_active:
+                return
 
         fmsg = FollowJointTrajectory.Feedback()
 
@@ -158,7 +216,8 @@ class PointQueueProxy:
         fmsg.actual.velocities = msg.velocity
         fmsg.actual.effort = msg.effort
 
-        self._action_server.publish_feedback(fmsg)
+        with self._goal_lock:
+            self._goal_handle.publish_feedback(fmsg)
 
 
     def _joint_distance(self, d0: dict[str, float], d1: dict[str, float]) -> float:
@@ -166,41 +225,77 @@ class PointQueueProxy:
         assert len(d0) == len(d1)
         return math.fsum([abs(val - d1[name]) for name, val in d0.items()])
 
+    def _rs_callback(self, msg):
+        with self._latest_robot_status_lock:
+            self._latest_robot_status = msg
+
+        with self._goal_lock:
+            if self._goal_handle is not None and self._goal_handle.is_active:
+                if msg.e_stopped.val == TriState.TRUE:
+                    self._logger.error("The E-Stop was activated. Aborting goal")
+                    self._goal_handle.abort()
+                elif msg.in_error.val == TriState.TRUE:
+                    self._logger.error(f"The controller is in an error state. Aborting goal")
+                    self._goal_handle.abort()
+                elif msg.drives_powered.val == TriState.FALSE:
+                    self._logger.error("The servos are not powered on. Call the /start_point_queue_mode service. Aborting goal")
+                    self._goal_handle.abort()
+                elif msg.mode.val != RobotMode.AUTO:
+                    self._logger.error("The pendant is in teach mode. Change to remote mode. Aborting goal")
+                    self._goal_handle.abort()
+                elif msg.motion_possible.val == TriState.FALSE:
+                    self._logger.error("Motion is no longer possible. Aborting goal")
+                    self._goal_handle.abort()
+
 
     def fjt_goal_callback(self, goal):
         self._logger.debug('fjt callback: entry')
 
         traj = goal.trajectory
         points = traj.points
-        points_sent: int = 0
 
-        self._logger.debug(f"received goal with {len(points)} traj pts")
+        self._logger.info(f"received goal with {len(points)} traj pts")
 
         # checks
-        # TODO: add locking (if needed)
-        if not self._latest_jstates:
-            error_string = "waiting for (initial) feedback from controller"
-            self._logger.error(error_string)
-            return FollowJointTrajectory.Result(
-                error_code=FollowJointTrajectory.Result.INVALID_GOAL,
-                error_string=error_string)
-
+        with self._latest_joint_states_lock:
+            if not self._latest_joint_states:
+                error_string = "waiting for (initial) joint_states message from controller"
+                self._logger.error(error_string)
+                return GoalResponse.REJECT
+        with self._latest_robot_status_lock:
+            if not self._latest_robot_status:
+                error_string = "waiting for (initial) robot_status message from controller"
+                self._logger.error(error_string)
+                return GoalResponse.REJECT
+            elif self._latest_robot_status.e_stopped.val == TriState.TRUE:
+                self._logger.error("The E-Stop is active. Rejecting goal")
+                return GoalResponse.REJECT
+            elif self._latest_robot_status.in_error.val == TriState.TRUE:
+                self._logger.error(f"The controller is in an error state. Rejecting goal")
+                return GoalResponse.REJECT
+            elif self._latest_robot_status.drives_powered.val == TriState.FALSE:
+                self._logger.error("The servos are not powered on. Call the /start_point_queue_mode service. Rejecting goal")
+                return GoalResponse.REJECT
+            elif self._latest_robot_status.mode.val != RobotMode.AUTO:
+                self._logger.error("The pendant is in teach mode. Change to remote mode. Rejecting goal")
+                return GoalResponse.REJECT
+            elif self._latest_robot_status.motion_possible.val == TriState.FALSE:
+                self._logger.error("Motion is not longer possible right now. Rejecting goal")
+                return GoalResponse.REJECT
+            
         if len(points) == 0:
-            # TODO: implement motoman_driver/industrial_robot_client behaviour
-            # (ie: cancel any executing trajectory)
-            error_string = "not executing an empty trajectory"
-            self._logger.warning(error_string)
-            return FollowJointTrajectory.Result(
-                error_code=FollowJointTrajectory.Result.SUCCESSFUL,
-                error_string=error_string)
+            error_string = "Empty trajectory"
+            with self._goal_lock:
+                if self._goal_handle is not None and self._goal_handle.is_active:
+                    self._goal_handle.abort()
+            self._logger.error(error_string)
+            return GoalResponse.REJECT
 
         if len(traj.joint_names) == 0:
             error_string = "no joint names, can't continue"
             self._logger.error(error_string)
-            return FollowJointTrajectory.Result(
-                error_code=FollowJointTrajectory.Result.INVALID_JOINTS,
-                error_string=error_string)
-
+            return GoalResponse.REJECT
+        
         # arbitrary, but there aren't (m)any Motoman robots with less than
         # four joints, especially not ones supported by MotoROS2
         if len(traj.joint_names) < 4:
@@ -210,6 +305,30 @@ class PointQueueProxy:
         # correspond to the MotoROS2 configured joint names, but we have no
         # way of accessing MotoROS2's configuration at the moment.
         # (could potentially sample 'joint_states' topic and use those names)
+        self._logger.info("Accepting goal")
+        return GoalResponse.ACCEPT
+
+    async def fjt_execute_callback(self, goal_handle):
+
+        self._logger.info("Executing goal")
+
+        traj = goal_handle.request.trajectory
+        points = traj.points
+        points_sent: int = 0
+
+        last_traj_point = traj.points[-1]
+        fjt_requested_duration_msg = last_traj_point.time_from_start
+        fjt_requested_duration = Duration.from_msg(fjt_requested_duration_msg)
+        goal_time_tolerance_msg = goal_handle.request.goal_time_tolerance
+        goal_time_tolerance = Duration.from_msg(goal_time_tolerance_msg)
+        
+        start_time = Time.from_msg(traj.header.stamp)
+        if(start_time.nanoseconds == 0):
+            start_time = self._node._clock.now()
+
+        # This order of operations is needed because for some reason, durations can be added to times, but not to each other
+        # This is fixed in rolling, but is the case in jazzy and before.
+        deadline = (start_time + fjt_requested_duration) + goal_time_tolerance
 
         # we're going to process the goal, so relay JointStates published
         # by MotoROS2 as FollowJointTrajectory_Feedback
@@ -220,12 +339,35 @@ class PointQueueProxy:
         while rclpy.ok() and (points_sent < len(points)):
             self._logger.debug(f"attempting to queue pt {points_sent}")
 
-            # TODO: check whether goal has been cancelled in the meantime
             # TODO: check whether js watchdog has bitten and cancel/abort goal ourselves
 
+            with self._goal_lock:
+                if not goal_handle.is_active:
+                    self._logger.error("The goal is no longer active. No longer queueing points")
+                    return FollowJointTrajectory.Result(
+                        # TODO: use MotoROS2 error reporting method
+                        error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                        error_string="Goal aborted") 
+                elif goal_handle.is_cancel_requested:
+                    goal_handle.canceled()
+                    self._logger.error("The goal was cancelled. No longer queueing points")
+                    return FollowJointTrajectory.Result(
+                        # TODO: use MotoROS2 error reporting method
+                        error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                        error_string="Goal cancelled") 
+                elif self._abort_on_timeout and self._node._clock.now() > deadline:
+                    goal_handle.abort()
+                    sec, nsec = deadline.seconds_nanoseconds()
+                    self._logger.error(f"Aborting goal: Timeout reached before sending all points -- deadline: {sec}.{nsec}")
+                    return FollowJointTrajectory.Result(
+                            # TODO: use MotoROS2 error reporting method
+                            error_code=FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED,
+                            error_string="Goal aborted") 
+
             pt = points[points_sent]
-            result = self._queue_point(
+            result = asyncio.run(self._queue_point(
                 joint_names=traj.joint_names, pt=pt, max_retries=self._max_retries)
+            )
 
             # if this is an error, or still BUSY, something is wrong. Abort
             # the goal and report error
@@ -233,6 +375,9 @@ class PointQueueProxy:
                 error_string = (f"failed to queue pt {points_sent}, aborting goal "
                                 f"(queue server reported: {result})")
                 self._logger.error(error_string)
+                with self._goal_lock:
+                    if self._goal_handle is not None and self._goal_handle.is_active:
+                        goal_handle.abort()
                 return FollowJointTrajectory.Result(
                     # TODO: use MotoROS2 error reporting method
                     error_code=FollowJointTrajectory.Result.INVALID_GOAL,
@@ -258,35 +403,51 @@ class PointQueueProxy:
             "waiting for robot to reach final traj pt "
             f"(threshold: {self._convergence_threshold} rad)")
 
-        # TODO: add a timeout. If JointStates haven't converged within the
-        # timeout, consider goal to have failed (regardless of whether the
-        # pts were successfully queued).
-        # Would also need to make sure to cancel any active motion
-
-        # TODO: add locking (if needed)
-        if not self._latest_jstates:
-            self._logger.warning("Can't track progress as no joint "
-                "states received, not waiting for execution before reporting "
-                "success")
-        else:
-            last_traj_dict = dict(zip(traj.joint_names, points[-1].positions))
-            rate = self._node.create_rate(30.0)
-            while rclpy.ok():
-                # TODO: add locking (if needed)
+        last_traj_dict = dict(zip(traj.joint_names, points[-1].positions))
+        rate = self._node.create_rate(30.0)
+        while rclpy.ok():
+            with self._goal_lock:
+                if not goal_handle.is_active:
+                    self._logger.error("The goal is no longer active. No longer waiting for convergence")
+                    return FollowJointTrajectory.Result(
+                        # TODO: use MotoROS2 error reporting method
+                        error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                        error_string="Goal aborted") 
+                elif goal_handle.is_cancel_requested:
+                    goal_handle.canceled()
+                    self._logger.error("The goal was cancelled. No longer waiting for convergence")
+                    return FollowJointTrajectory.Result(
+                        # TODO: use MotoROS2 error reporting method
+                        error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                        error_string="Goal cancelled") 
+                elif self._abort_on_timeout and self._node._clock.now() > deadline:
+                    goal_handle.abort()
+                    sec, nsec = deadline.seconds_nanoseconds()
+                    self._logger.error(f"Aborting goal: Timeout reached before convergence -- deadline: {sec}.{nsec}")
+                    return FollowJointTrajectory.Result(
+                            # TODO: use MotoROS2 error reporting method
+                            error_code=FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED,
+                            error_string="Goal aborted") 
+            with self._latest_joint_states_lock:
                 js_dict = dict(zip(
-                    self._latest_jstates.name, self._latest_jstates.position))
-                dist = self._joint_distance(last_traj_dict, js_dict)
-                self._logger.debug(
-                    f"remaining distance: {dist:.4f}", throttle_duration_sec=1)
-                if dist <= self._convergence_threshold:
-                    self._logger.info(
-                        f"reached final traj pt (distance: {dist:.4f})")
-                    break
-                rate.sleep()
+                    self._latest_joint_states.name, self._latest_joint_states.position))
+            dist = self._joint_distance(last_traj_dict, js_dict)
+            self._logger.debug(
+                f"remaining distance: {dist:.4f}", throttle_duration_sec=1)
+            if dist <= self._convergence_threshold:
+                self._logger.info(
+                    f"reached final traj pt (distance: {dist:.4f})")
+                break
+            rate.sleep()
 
-        # done executing the trajectory, so report the result
-        # TODO: result could be negative if there was an error (RobotStatus),
-        # it takes too long to reach the last traj pt, etc.
+        with self._goal_lock:
+            if not goal_handle.is_active:
+                self._logger().error('The goal is no longer active. Something went wrong after convergence')
+                return FollowJointTrajectory.Result(
+                        # TODO: use MotoROS2 error reporting method
+                        error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                        error_string="Goal aborted") 
+            goal_handle.succeed()
         result = FollowJointTrajectory.Result(
             error_code=FollowJointTrajectory.Result.SUCCESSFUL,
             error_string="")
